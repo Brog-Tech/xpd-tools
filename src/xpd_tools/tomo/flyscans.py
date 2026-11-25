@@ -291,6 +291,8 @@ def tomo_flyscan(
     use_shutter: bool = True,
     sample_name: str | None = None,
     time_based: bool = False,
+    extend_past_stop: bool = False,
+    overtravel_margin: float = 0.0,
     panda: HDFPanda | None = None,
     rot_motor: RotationMotor | None = None,
     fe_shutter: Shutter | None = None,
@@ -316,6 +318,14 @@ def tomo_flyscan(
     are armed, the PandA last, so no frames are taken before the motor reaches
     speed. The fast shutter opens only after everything is armed, just before the
     fly starts, so the sample is not exposed earlier.
+
+    Every detector's last trigger comes at ``stop``, where the motor normally starts
+    to decelerate, so the last images are taken while it slows down. With
+    ``extend_past_stop`` the motor keeps its velocity past ``stop`` for the longest
+    exposure time (plus ``overtravel_margin``), so the last images are taken at the
+    same speed as the others. The triggers still end at ``stop``. The start
+    document records the extra time and distance as ``overtravel_time`` and
+    ``overtravel_distance``.
 
     If a few frames are dropped (at most :data:`MAX_MISSING_FRAMES` per device) the
     scan keeps the frames it has and only logs a warning.
@@ -348,6 +358,14 @@ def tomo_flyscan(
         The name of the sample being scanned.
     time_based : bool, default False
         Whether the triggers are equally spaced in time, as opposed to in position.
+    extend_past_stop : bool, default False
+        Whether to keep the motor at constant velocity past ``stop`` until the
+        longest exposure after the last trigger has finished. The motor then
+        travels ``velocity * (longest exposure + overtravel_margin)`` further
+        before it decelerates, which must be within its limits.
+    overtravel_margin : float, default 0.0
+        Extra seconds at constant velocity added to the longest exposure time when
+        ``extend_past_stop`` is True. Must not be negative.
     panda : HDFPanda | None, default None
         The PandA producing the triggers; None uses ``panda1``.
     rot_motor : RotationMotor | None, default None
@@ -371,11 +389,16 @@ def tomo_flyscan(
     ------
     ValueError
         If the detector configs don't work together, see
-        :func:`~xpd_tools.tomo.utils.validate_detector_configs`, or
-        ``trigger_period`` is too short for a detector's exposure plus deadtime.
+        :func:`~xpd_tools.tomo.utils.validate_detector_configs`,
+        ``trigger_period`` is too short for a detector's exposure plus deadtime,
+        or ``overtravel_margin`` is negative.
     RuntimeError
         If a device drops more than :data:`MAX_MISSING_FRAMES` frames.
     """
+    if overtravel_margin < 0:
+        raise ValueError(
+            f"overtravel_margin must not be negative, got {overtravel_margin}."
+        )
     configs = to_detector_configs(detector_configs)
     panda = ensure_available(HDFPanda, panda, DEFAULT_DEVICE_NAMES["panda"])
     rot_motor = ensure_available(
@@ -457,6 +480,13 @@ def tomo_flyscan(
 
     yield from _check_shutters_open(beam_shutters)
 
+    # Every detector's last trigger comes at stop, so the longest exposure is the
+    # last to finish.
+    overtravel_time = (
+        max(config.exposure_time for config in configs) + overtravel_margin
+        if extend_past_stop
+        else 0.0
+    )
     flyer_info, motor_info = yield from compute_flyscan_models(
         panda,
         rot_motor,
@@ -467,8 +497,21 @@ def tomo_flyscan(
         acq_time_overhead=0.0,
         time_based=time_based,
         position_dataset_name=ROTATION_DATASET_NAME,
+        overtravel_time=overtravel_time,
     )
     flyer_info = flyer_info.model_copy(update={"ttl_routes": routing.routes})
+    if extend_past_stop:
+        overtravel_distance = motor_info.end_position - stop
+        logger.info(
+            "Keeping %s at constant velocity for %.3f s (%.4f) past stop %s.",
+            rot_motor.name,
+            overtravel_time,
+            overtravel_distance,
+            stop,
+        )
+        # The run has not started yet, so the start document still gets these.
+        _md.setdefault("overtravel_time", overtravel_time)
+        _md.setdefault("overtravel_distance", overtravel_distance)
 
     # Each detector exposes for its own time on each of its triggers, and fills the
     # rest of its D base periods with deadtime.
@@ -652,6 +695,8 @@ def tomo_nd_step_scan(
     sample_out_velocity: float | None = None,
     sample_name: str | None = None,
     time_based: bool = False,
+    extend_past_stop: bool = False,
+    overtravel_margin: float = 0.0,
     snake_axes: bool | Sequence[Steppable] = False,
     relative: bool = False,
     num_retries: int = 0,
@@ -717,6 +762,11 @@ def tomo_nd_step_scan(
         The name of the sample being scanned.
     time_based : bool, default False
         Whether the triggers are equally spaced in time, as opposed to in position.
+    extend_past_stop : bool, default False
+        Whether to keep the rotation motor at constant velocity past ``stop``
+        until the longest exposure has finished. See :func:`tomo_flyscan`.
+    overtravel_margin : float, default 0.0
+        Extra seconds added to that time. See :func:`tomo_flyscan`.
     snake_axes : bool | Sequence[Steppable], default False
         If True, snake every axis but the outermost; otherwise, the motors to snake.
     relative : bool, default False
@@ -862,6 +912,8 @@ def tomo_nd_step_scan(
                         use_shutter=use_shutter,
                         sample_name=sample_name,
                         time_based=time_based,
+                        extend_past_stop=extend_past_stop,
+                        overtravel_margin=overtravel_margin,
                         panda=panda,
                         rot_motor=rot_motor,
                         fe_shutter=fe_shutter,
@@ -920,6 +972,8 @@ def tomo_flyscan_loop(
     use_shutter: bool = True,
     sample_name: str | None = None,
     time_based: bool = False,
+    extend_past_stop: bool = False,
+    overtravel_margin: float = 0.0,
     num_retries: int = 0,
     sample_out_motor: AsyncEpicsMotor | None = None,
     panda: HDFPanda | None = None,
@@ -970,6 +1024,11 @@ def tomo_flyscan_loop(
         The name of the sample being scanned.
     time_based : bool, default False
         Whether the triggers are equally spaced in time.
+    extend_past_stop : bool, default False
+        Whether to keep the rotation motor at constant velocity past ``stop``
+        until the longest exposure has finished. See :func:`tomo_flyscan`.
+    overtravel_margin : float, default 0.0
+        Extra seconds added to that time. See :func:`tomo_flyscan`.
     num_retries : int, default 0
         How many times to retry a failed tomogram.
     sample_out_motor : AsyncEpicsMotor | None, default None
@@ -1003,6 +1062,8 @@ def tomo_flyscan_loop(
         sample_out_velocity=sample_out_velocity,
         sample_name=sample_name,
         time_based=time_based,
+        extend_past_stop=extend_past_stop,
+        overtravel_margin=overtravel_margin,
         num_retries=num_retries,
         sample_out_motor=sample_out_motor,
         panda=panda,
@@ -1034,6 +1095,8 @@ def tomo_1d_step_scan(
     dark_flat_exposure_time: ExposureTime | None = None,
     sample_out_velocity: float | None = None,
     time_based: bool = False,
+    extend_past_stop: bool = False,
+    overtravel_margin: float = 0.0,
     sample_out_motor: AsyncEpicsMotor | None = None,
     panda: HDFPanda | None = None,
     rot_motor: RotationMotor | None = None,
@@ -1092,6 +1155,11 @@ def tomo_1d_step_scan(
         Velocity to move the sample out for flats at.
     time_based : bool, default False
         Whether the triggers are equally spaced in time.
+    extend_past_stop : bool, default False
+        Whether to keep the rotation motor at constant velocity past ``stop``
+        until the longest exposure has finished. See :func:`tomo_flyscan`.
+    overtravel_margin : float, default 0.0
+        Extra seconds added to that time. See :func:`tomo_flyscan`.
     sample_out_motor : AsyncEpicsMotor | None, default None
         The motor that moves the sample out for flats; None uses ``amTopX``.
     panda : HDFPanda | None, default None
@@ -1125,6 +1193,8 @@ def tomo_1d_step_scan(
         sample_out_velocity=sample_out_velocity,
         sample_name=sample_name,
         time_based=time_based,
+        extend_past_stop=extend_past_stop,
+        overtravel_margin=overtravel_margin,
         relative=relative,
         num_retries=num_retries,
         sample_out_motor=sample_out_motor,
@@ -1162,6 +1232,8 @@ def tomo_2d_step_scan(
     dark_flat_exposure_time: ExposureTime | None = None,
     sample_out_velocity: float | None = None,
     time_based: bool = False,
+    extend_past_stop: bool = False,
+    overtravel_margin: float = 0.0,
     sample_out_motor: AsyncEpicsMotor | None = None,
     panda: HDFPanda | None = None,
     rot_motor: RotationMotor | None = None,
@@ -1230,6 +1302,11 @@ def tomo_2d_step_scan(
         Velocity to move the sample out for flats at.
     time_based : bool, default False
         Whether the triggers are equally spaced in time.
+    extend_past_stop : bool, default False
+        Whether to keep the rotation motor at constant velocity past ``stop``
+        until the longest exposure has finished. See :func:`tomo_flyscan`.
+    overtravel_margin : float, default 0.0
+        Extra seconds added to that time. See :func:`tomo_flyscan`.
     sample_out_motor : AsyncEpicsMotor | None, default None
         The motor that moves the sample out for flats; None uses ``amTopX``.
     panda : HDFPanda | None, default None
@@ -1267,6 +1344,8 @@ def tomo_2d_step_scan(
         sample_out_velocity=sample_out_velocity,
         sample_name=sample_name,
         time_based=time_based,
+        extend_past_stop=extend_past_stop,
+        overtravel_margin=overtravel_margin,
         snake_axes=snake_axes,
         relative=relative,
         num_retries=num_retries,

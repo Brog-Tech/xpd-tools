@@ -298,6 +298,50 @@ def calculate_move_time_for_flyscan(
     return max(fastest_possible_move_time, total_acq_time)
 
 
+def calculate_overtravel(
+    start_position: float,
+    stop_position: float,
+    move_time: float,
+    overtravel_time: float,
+) -> float:
+    """Calculate how far past the stop position the motor must keep moving.
+
+    The motor's constant-velocity phase ends at ``stop_position``, where it starts
+    to decelerate. To keep the motor at that velocity for ``overtravel_time`` more
+    seconds, for example while the last exposure finishes, it must travel this much
+    further before it decelerates.
+
+    Parameters
+    ----------
+    start_position : float
+        The start position of the flyscan.
+    stop_position : float
+        The stop position of the flyscan.
+    move_time : float
+        The time to move from ``start_position`` to ``stop_position``, in seconds.
+    overtravel_time : float
+        The time to keep moving at constant velocity past ``stop_position``.
+
+    Returns
+    -------
+    float
+        The signed distance past ``stop_position``, in the direction of the scan.
+
+    Raises
+    ------
+    ValueError
+        If ``move_time`` is not positive or ``overtravel_time`` is negative.
+    """
+    if move_time <= 0:
+        raise ValueError(f"move_time must be positive, got {move_time}.")
+    if overtravel_time < 0:
+        raise ValueError(
+            f"overtravel_time must not be negative, got {overtravel_time}."
+        )
+    velocity = (stop_position - start_position) / move_time
+    return velocity * overtravel_time
+
+
 def construct_fly_info_models(
     num_pulses: int,
     max_exposure_time: float,
@@ -311,6 +355,7 @@ def construct_fly_info_models(
     time_based: bool = False,
     position_dataset_name: str = "Angle",
     position_dataset_units: str = "deg",
+    overtravel_time: float = 0.0,
 ) -> tuple[SingleAxisFlyscanInfo, FlyMotorInfo]:
     """Construct the fly info models for a single axis flyscan.
 
@@ -344,11 +389,21 @@ def construct_fly_info_models(
         The name of the dataset for the position values.
     position_dataset_units : str, default "deg"
         The units of the dataset for the position values.
+    overtravel_time : float, default 0.0
+        Seconds to keep the motor at constant velocity past ``stop_position``,
+        see :func:`calculate_overtravel`. The triggers are not changed, so they
+        still end at ``stop_position``; only the motor's move is longer.
 
     Returns
     -------
     tuple[SingleAxisFlyscanInfo, FlyMotorInfo]
         The fly info models for a single axis flyscan.
+
+    Raises
+    ------
+    ValueError
+        If ``overtravel_time`` is negative, or the position triggers don't fit
+        the encoder counts.
     """
     # Get the start position in PandA encoder counts, relative to the encoder value
     # read at the current motor position.
@@ -394,9 +449,14 @@ def construct_fly_info_models(
         position_offset=current_position - current_encoder_value * encoder_resolution,
     )
 
+    # Keep the motor at the same velocity for overtravel_time past the stop
+    # position, so it only starts to decelerate after that.
+    overtravel = calculate_overtravel(
+        start_position, stop_position, move_time, overtravel_time
+    )
     motor_info = FlyMotorInfo(
         start_position=start_position,
-        end_position=stop_position,
-        time_for_move=move_time,
+        end_position=stop_position + overtravel,
+        time_for_move=move_time + overtravel_time,
     )
     return flyer_info, motor_info

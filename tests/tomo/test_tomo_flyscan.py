@@ -296,3 +296,67 @@ def test_tomo_flyscan_missed_frames(
         with pytest.raises(expected):
             RE(plan)
         assert collected == []
+
+
+def _spy_models(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+    original = flyscans.compute_flyscan_models
+
+    def _spy(*args, **kwargs):
+        calls.append(kwargs)
+        return (yield from original(*args, **kwargs))
+
+    monkeypatch.setattr(flyscans, "compute_flyscan_models", _spy)
+    return calls
+
+
+def test_tomo_flyscan_no_overtravel_by_default(
+    RE: RunEngine, tomo_rig: TomoRig, docs, sleeps, monkeypatch
+):
+    calls = _spy_models(monkeypatch)
+    RE(_flyscan(tomo_rig))
+    (kwargs,) = calls
+    assert kwargs["overtravel_time"] == 0.0
+    assert "overtravel_time" not in docs["start"][0]
+    assert "overtravel_distance" not in docs["start"][0]
+
+
+@pytest.mark.parametrize("start, stop", [(0, 180), (180, 0)])
+def test_tomo_flyscan_extends_past_stop(
+    RE: RunEngine, tomo_rig: TomoRig, docs, sleeps, monkeypatch, start, stop
+):
+    calls = _spy_models(monkeypatch)
+    rig = tomo_rig
+    configs = [rig.config(rig.pilatus, 12, 0.002), rig.config(rig.iris, 6, 0.02)]
+    RE(
+        _flyscan(
+            rig,
+            configs,
+            start=start,
+            stop=stop,
+            extend_past_stop=True,
+            overtravel_margin=0.01,
+        )
+    )
+
+    # The longest exposure (the Kinetix's 20 ms) plus the margin.
+    (kwargs,) = calls
+    assert kwargs["overtravel_time"] == pytest.approx(0.03)
+    start_doc = docs["start"][0]
+    assert start_doc["overtravel_time"] == pytest.approx(0.03)
+    assert start_doc["stop_position"] == stop
+    # The motor keeps moving the same way, past the stop position.
+    distance = start_doc["overtravel_distance"]
+    assert distance != 0
+    assert (distance > 0) == (stop > start)
+    # Every detector still gets all its frames.
+    assert _frames_written(docs, "pilatus1") == 13
+    assert _frames_written(docs, "iris1") == 7
+
+
+def test_tomo_flyscan_rejects_negative_overtravel_margin(
+    RE: RunEngine, tomo_rig: TomoRig, docs
+):
+    with pytest.raises(ValueError, match="overtravel_margin"):
+        RE(_flyscan(tomo_rig, extend_past_stop=True, overtravel_margin=-0.1))
+    assert "start" not in docs

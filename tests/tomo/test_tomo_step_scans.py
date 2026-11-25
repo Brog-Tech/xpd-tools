@@ -314,3 +314,45 @@ def test_rejects_malformed_axes(RE: RunEngine, recorder: Recorder, stages, confi
                 snake_axes=[stage_y],
             )
         )
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        lambda configs, stages: tomo_flyscan_loop(
+            configs, num_iterations=2, extend_past_stop=True, overtravel_margin=0.05
+        ),
+        lambda configs, stages: tomo_1d_step_scan(
+            configs, stages[0], 0, 1, 2, extend_past_stop=True, overtravel_margin=0.05
+        ),
+        lambda configs, stages: tomo_2d_step_scan(
+            configs,
+            stages[1],
+            0,
+            1,
+            1,
+            stages[0],
+            0,
+            1,
+            2,
+            extend_past_stop=True,
+            overtravel_margin=0.05,
+        ),
+    ],
+    ids=["loop", "1d", "2d"],
+)
+def test_overtravel_is_forwarded(
+    RE: RunEngine, recorder: Recorder, stages, configs, plan
+):
+    RE(plan(configs, stages))
+    assert len(recorder.flyscans) == 2
+    for kwargs in recorder.flyscans:
+        assert kwargs["extend_past_stop"] is True
+        assert kwargs["overtravel_margin"] == 0.05
+
+
+def test_overtravel_is_off_by_default(RE: RunEngine, recorder: Recorder, configs):
+    RE(tomo_nd_step_scan(configs))
+    (kwargs,) = recorder.flyscans
+    assert kwargs["extend_past_stop"] is False
+    assert kwargs["overtravel_margin"] == 0.0

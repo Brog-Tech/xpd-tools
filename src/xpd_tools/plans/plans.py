@@ -59,6 +59,7 @@ def compute_flyscan_models(
     time_based: bool = False,
     position_dataset_name: str = "Angle",
     position_dataset_units: str = "deg",
+    overtravel_time: float = 0.0,
 ) -> Generator[Msg, Any, tuple[SingleAxisFlyscanInfo, FlyMotorInfo]]:
     """Read the motor and PandA, and build the flyer and motor models for a flyscan.
 
@@ -87,6 +88,9 @@ def compute_flyscan_models(
         Name of the PandA dataset holding the captured motor position.
     position_dataset_units : str, default "deg"
         Units of the captured motor position.
+    overtravel_time : float, default 0.0
+        Seconds to keep the motor at constant velocity past ``stop``, for example
+        while the last exposure finishes. The counter range check includes it.
 
     Returns
     -------
@@ -134,6 +138,7 @@ def compute_flyscan_models(
             time_based=time_based,
             position_dataset_name=position_dataset_name,
             position_dataset_units=position_dataset_units,
+            overtravel_time=overtravel_time,
         )
 
     flyer_info, motor_info = fly_info_models(current_panda_encoder_value)

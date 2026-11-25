@@ -14,6 +14,7 @@ from xpd_tools.flyers import (
     SingleAxisFlyscanInfo,
     TtlRoute,
     calculate_move_time_for_flyscan,
+    calculate_overtravel,
     construct_fly_info_models,
 )
 
@@ -270,6 +271,78 @@ def test_pcomp_start_does_not_depend_on_where_the_motor_is():
         )
         starts.add(flyer_info.start)
     assert starts == {1000 + 1111}
+
+
+@pytest.mark.parametrize(
+    "start, stop, move_time, overtravel_time, expected",
+    [
+        (0.0, 180.0, 18.0, 0.5, 5.0),
+        # A negative scan overtravels in the negative direction.
+        (180.0, 0.0, 18.0, 0.5, -5.0),
+        (0.0, 180.0, 18.0, 0.0, 0.0),
+    ],
+)
+def test_calculate_overtravel(start, stop, move_time, overtravel_time, expected):
+    assert calculate_overtravel(start, stop, move_time, overtravel_time) == (
+        pytest.approx(expected)
+    )
+
+
+@pytest.mark.parametrize(
+    "move_time, overtravel_time, match",
+    [(0.0, 0.5, "move_time"), (18.0, -0.1, "overtravel_time")],
+)
+def test_calculate_overtravel_raises(move_time, overtravel_time, match):
+    with pytest.raises(ValueError, match=match):
+        calculate_overtravel(0.0, 180.0, move_time, overtravel_time)
+
+
+@pytest.mark.parametrize("time_based", [False, True])
+@pytest.mark.parametrize("start_position, stop_position", [(0.0, 180.0), (180.0, 0.0)])
+def test_construct_fly_info_models_overtravel(
+    start_position: float, stop_position: float, time_based: bool
+):
+    kwargs = {
+        "num_pulses": 181,
+        "max_exposure_time": 0.1,
+        "start_position": start_position,
+        "stop_position": stop_position,
+        "encoder_resolution": 0.001,
+        "max_motor_velocity": 100.0,
+        "current_position": 0.0,
+        "current_encoder_value": 0,
+        "time_based": time_based,
+    }
+    flyer_plain, motor_plain = construct_fly_info_models(**kwargs)
+    flyer_info, motor_info = construct_fly_info_models(**kwargs, overtravel_time=0.5)
+
+    def velocity(info: FlyMotorInfo) -> float:
+        return (info.end_position - info.start_position) / info.time_for_move
+
+    # The triggers don't change: they still end at the stop position.
+    assert flyer_info == flyer_plain
+    # The motor keeps the same velocity for 0.5 s past the stop position.
+    assert velocity(motor_info) == pytest.approx(velocity(motor_plain))
+    assert motor_info.start_position == pytest.approx(start_position)
+    assert motor_info.end_position == pytest.approx(
+        stop_position + 0.5 * velocity(motor_plain)
+    )
+    assert motor_info.time_for_move == pytest.approx(motor_plain.time_for_move + 0.5)
+
+
+def test_construct_fly_info_models_rejects_negative_overtravel():
+    with pytest.raises(ValueError, match="overtravel_time"):
+        construct_fly_info_models(
+            num_pulses=181,
+            max_exposure_time=0.1,
+            start_position=0.0,
+            stop_position=180.0,
+            encoder_resolution=0.001,
+            max_motor_velocity=100.0,
+            current_position=0.0,
+            current_encoder_value=0,
+            overtravel_time=-1.0,
+        )
 
 
 @pytest.fixture
